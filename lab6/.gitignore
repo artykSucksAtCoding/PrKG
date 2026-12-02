@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Виртуальные окружения
+venv/
+.venv/
+env/
+ENV/
+
+# PyInstaller / Сборка
+pkg/lab6/src/build/
+pkg/lab6/src/dist/
+*.manifest
+*.spec
+
+# Тестирование
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Настройки IDE
+.idea/
+.vscode/
+
+# Файлы ОС
+.DS_Store
+Thumbs.db

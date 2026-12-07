@@ -1,47 +1,34 @@
+"""Точка входа. Без аргументов — GUI. --smoke-test — проверка без GUI (код возврата 0 при успехе)."""
+import os
 import sys
-import argparse
-import renderer
-import numpy as np
+
 
 def smoke_test():
-    print("Running Lab 6 smoke test...")
-    mesh = renderer.generate_part(7)
-    print(f"Generated mesh with {len(mesh.vertices)} vertices")
-    
-    # Test matrix math
-    T = renderer.translate_mat(10, 20, 30)
-    S = renderer.scale_mat(2, 2, 2)
-    M = renderer.mat_mul(T, S)
-    print("Matrix multiplication test passed")
-    
-    # Test lookAt and perspective
-    view = renderer.look_at_mat(np.array([10, 10, 10], dtype=np.float32), 
-                                 np.array([0, 0, 0], dtype=np.float32), 
-                                 np.array([0, 1, 0], dtype=np.float32))
-    proj = renderer.perspective_mat(np.radians(45), 1.0, 1.0, 100.0)
-    print("Camera matrices test passed")
-    
-    # Test Euler check
-    char = mesh.get_euler_char()
-    print(f"Euler characteristic (V-E+F): {char}")
-    
-    print("Smoke test passed!")
-    return 0
+    from PIL import Image
+    from scene import Scene
+    import worker as wk
+    s = Scene(7)
+    ok = all(i["ok"] for i in s.info())
+    imgs, t = wk.render_all(s)
+    out = os.path.join(os.getcwd(), "smoke_out")
+    os.makedirs(out, exist_ok=True)
+    for k, im in imgs.items():
+        Image.fromarray(im).save(os.path.join(out, k + ".png"))
+    lines = ["%s: V=%d E=%d F=%d V-E+F=%d (ожидается %d)" % (i["name"], i["V"], i["E"], i["F"], i["euler"], i["expected"])
+             for i in s.info()]
+    lines.append("topology_ok=%s render_ms=%.0f" % (ok, t * 1000))
+    with open(os.path.join(out, "result.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    return 0 if ok else 1
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--smoke-test', action='store_true')
-    args = parser.parse_args()
-
-    if args.smoke_test:
+    if "--smoke-test" in sys.argv:
         sys.exit(smoke_test())
+    from gui import run
+    run()
 
-    from PyQt6.QtWidgets import QApplication
-    from gui import MainWindow
-    app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

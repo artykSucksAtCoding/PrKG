@@ -1,124 +1,226 @@
-import sys
+"""PyQt6: визуализация отсечения. ЛКМ по окну — перетаскивание окна, ЛКМ вне окна — сдвиг сцены, колесо — масштаб."""
+import time
 import numpy as np
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QPushButton, QLabel, QGroupBox, QFormLayout, QSpinBox)
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QPainter, QColor, QPen
+from PyQt6.QtCore import Qt, QPointF, QRectF
+from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
+                             QMessageBox, QPushButton, QVBoxLayout, QWidget)
+import clipping as cl
+import parser as pr
+import spatial as sp
+import worker as wk
 
-import clipping
-import spatial
-import worker
+DEMO = """5
+-20 30 120 60
+10 10 90 90
+-30 -30 130 130
+50 -40 50 140
+120 20 140 80
+0 0 100 100
+polygon 3
+-20 30
+60 -30
+130 120
+polygon 8
+10 -40
+90 -40
+90 90
+70 90
+70 -10
+30 -10
+30 90
+10 90
+"""
 
-class ClippingWidget(QWidget):
-    def __init__(self):
+
+class Canvas(QWidget):
+    def __init__(self, owner):
         super().__init__()
-        self.setMinimumSize(800, 600)
-        self.window_rect = (200, 200, 600, 400) # xmin, ymin, xmax, ymax
-        self.segments = worker.generate_random_segments(1000, (0, 0, 800, 600))
-        self.aabbs = spatial.get_aabb(self.segments)
-        self.polygon = [(100, 100), (400, 50), (700, 300), (300, 500)]
-        self.mode = "Segments" # Segments or Polygon
-        self.algo = "Cohen-Sutherland"
-        
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(255, 255, 255))
-        
-        # Draw Window
-        painter.setPen(QPen(QColor(255, 0, 0), 2))
-        w_xmin, w_ymin, w_xmax, w_ymax = self.window_rect
-        painter.drawRect(int(w_xmin), int(w_ymin), int(w_xmax - w_xmin), int(w_ymax - w_ymin))
-        
-        if self.mode == "Segments":
-            # Draw Original Segments (light gray)
-            painter.setPen(QPen(QColor(200, 200, 200), 1))
-            for s in self.segments:
-                painter.drawLine(int(s[0]), int(s[1]), int(s[2]), int(s[3]))
-            
-            # Draw Clipped Segments (blue)
-            painter.setPen(QPen(QColor(0, 0, 255), 2))
-            for s in self.segments:
-                if self.algo == "Cohen-Sutherland":
-                    res = clipping.cohen_sutherland(s[0], s[1], s[2], s[3], *self.window_rect)
-                else:
-                    res = clipping.liang_barsky(s[0], s[1], s[2], s[3], *self.window_rect)
-                
-                if res[4]:
-                    painter.drawLine(int(res[0]), int(res[1]), int(res[2]), int(res[3]))
+        self.owner = owner
+        self.setMinimumSize(760, 620)
+        self.scale, self.ox, self.oy = 4.0, 150.0, 480.0
+        self.drag = None
+
+    def w2s(self, x, y):
+        return QPointF(self.ox + x * self.scale, self.oy - y * self.scale)
+
+    def s2w(self, p):
+        return (p.x() - self.ox) / self.scale, (self.oy - p.y()) / self.scale
+
+    def mousePressEvent(self, e):
+        wx, wy = self.s2w(e.position())
+        xmin, ymin, xmax, ymax = self.owner.window
+        inside = xmin <= wx <= xmax and ymin <= wy <= ymax
+        self.drag = ("win" if inside else "pan", e.position(), self.owner.window)
+        if not inside:
+            self.drag = ("pan", e.position(), (self.ox, self.oy))
+
+    def mouseMoveEvent(self, e):
+        if not self.drag:
+            return
+        kind, p0, orig = self.drag
+        d = e.position() - p0
+        if kind == "win":
+            dx, dy = d.x() / self.scale, -d.y() / self.scale
+            self.owner.window = (orig[0] + dx, orig[1] + dy, orig[2] + dx, orig[3] + dy)
         else:
-            # Draw Original Polygon (light gray)
-            painter.setPen(QPen(QColor(200, 200, 200), 1))
-            for i in range(len(self.polygon)):
-                p1, p2 = self.polygon[i], self.polygon[(i+1)%len(self.polygon)]
-                painter.drawLine(int(p1[0]), int(p1[1]), int(p2[0]), int(p2[1]))
-            
-            # Draw Clipped Polygon (green)
-            clipped = clipping.sutherland_hodgman(self.polygon, *self.window_rect)
-            if len(clipped) > 1:
-                painter.setPen(QPen(QColor(0, 150, 0), 2))
-                for i in range(len(clipped)):
-                    p1, p2 = clipped[i], clipped[(i+1)%len(clipped)]
-                    painter.drawLine(int(p1[0]), int(p1[1]), int(p2[0]), int(p2[1]))
+            self.ox, self.oy = orig[0] + d.x(), orig[1] + d.y()
+        self.owner.recompute()
+
+    def mouseReleaseEvent(self, e):
+        self.drag = None
+
+    def wheelEvent(self, e):
+        f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+        p = e.position()
+        wx, wy = self.s2w(p)
+        self.scale = max(0.05, min(500.0, self.scale * f))
+        self.ox, self.oy = p.x() - wx * self.scale, p.y() + wy * self.scale
+        self.update()
+
+    def _nice(self):
+        raw = 60 / self.scale
+        for m in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000):
+            if m >= raw:
+                return m
+        return 10000
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(250, 250, 250))
+        step = self._nice()
+        W, H = self.width(), self.height()
+        x0, y1 = self.s2w(QPointF(0, 0))
+        x1, y0 = self.s2w(QPointF(W, H))
+        p.setPen(QPen(QColor(225, 225, 225), 1))
+        gx = int(x0 // step) * step
+        while gx <= x1:
+            p.drawLine(self.w2s(gx, y0), self.w2s(gx, y1))
+            gx += step
+        gy = int(y0 // step) * step
+        while gy <= y1:
+            p.drawLine(self.w2s(x0, gy), self.w2s(x1, gy))
+            gy += step
+        p.setPen(QPen(QColor(40, 40, 40), 1.5))
+        p.drawLine(self.w2s(x0, 0), self.w2s(x1, 0))
+        p.drawLine(self.w2s(0, y0), self.w2s(0, y1))
+        p.setPen(QColor(60, 60, 60))
+        gx = int(x0 // step) * step
+        while gx <= x1:
+            p.drawText(self.w2s(gx, 0) + QPointF(2, 12), "%g" % gx)
+            gx += step
+        gy = int(y0 // step) * step
+        while gy <= y1:
+            if gy != 0:
+                p.drawText(self.w2s(0, gy) + QPointF(4, -2), "%g" % gy)
+            gy += step
+        o = self.owner
+        xmin, ymin, xmax, ymax = o.window
+        a, b = self.w2s(xmin, ymax), self.w2s(xmax, ymin)
+        p.setPen(QPen(QColor(0, 150, 60), 2))
+        p.drawRect(QRectF(a, b))
+        p.setPen(QPen(QColor(150, 150, 150), 1))
+        for s in o.segs[:20000]:
+            p.drawLine(self.w2s(s[0], s[1]), self.w2s(s[2], s[3]))
+        p.setPen(QPen(QColor(220, 30, 30), 2.5))
+        for s in o.visible[:20000]:
+            p.drawLine(self.w2s(s[0], s[1]), self.w2s(s[2], s[3]))
+        for poly in o.polys:
+            p.setPen(QPen(QColor(70, 70, 200), 1, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolygon(QPolygonF([self.w2s(*v) for v in poly]))
+        p.setPen(QPen(QColor(200, 30, 30), 2))
+        p.setBrush(QColor(230, 60, 60, 110))
+        for poly in o.clipped:
+            p.drawPolygon(QPolygonF([self.w2s(*v) for v in poly]))
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Lab 5: Clipping Algorithms")
-        self.resize(1000, 700)
-        
-        self.clip_widget = ClippingWidget()
-        self.init_ui()
-        
-        # 60 FPS Timer
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_scene)
-        self.timer.start(16)
-        self.angle = 0
+        self.setWindowTitle("ЛР 5. Отсечение отрезков и многоугольников (вариант 7)")
+        self.segs, self.window, self.polys = pr.parse_text(DEMO)
+        self.visible, self.clipped = [], []
+        self.big = None
+        self.tree = None
+        self.canvas = Canvas(self)
+        self.alg = QComboBox()
+        self.alg.addItems(["Сазерленд–Коэн", "Лианг–Барски"])
+        self.alg.currentIndexChanged.connect(self.recompute)
+        self.palg = QComboBox()
+        self.palg.addItems(["Авто (выпуклый — Сазерленд–Ходжман)", "Уайлер–Атертон"])
+        self.palg.currentIndexChanged.connect(self.recompute)
+        self.use_tree = QCheckBox("Quadtree")
+        self.use_tree.stateChanged.connect(self.recompute)
+        b1, b2 = QPushButton("Открыть файл…"), QPushButton("500 000 отрезков")
+        b1.clicked.connect(self.open_file)
+        b2.clicked.connect(self.make_big)
+        self.stat = QLabel("")
+        self.stat.setWordWrap(True)
+        side = QVBoxLayout()
+        for w in (b1, b2, QLabel("Отрезки"), self.alg, QLabel("Многоугольники"), self.palg, self.use_tree, self.stat):
+            side.addWidget(w)
+        side.addStretch(1)
+        sw = QWidget()
+        sw.setLayout(side)
+        sw.setFixedWidth(260)
+        root = QHBoxLayout()
+        root.addWidget(self.canvas, 1)
+        root.addWidget(sw)
+        c = QWidget()
+        c.setLayout(root)
+        self.setCentralWidget(c)
+        self.recompute()
 
-    def init_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QHBoxLayout(central)
-        
-        sidebar = QWidget()
-        sidebar.setFixedWidth(200)
-        sidebar_layout = QVBoxLayout(sidebar)
-        
-        self.btn_mode = QPushButton("Switch Mode (Seg/Poly)")
-        self.btn_mode.clicked.connect(self.toggle_mode)
-        sidebar_layout.addWidget(self.btn_mode)
-        
-        self.btn_algo = QPushButton("Switch Algo (CS/LB)")
-        self.btn_algo.clicked.connect(self.toggle_algo)
-        sidebar_layout.addWidget(self.btn_algo)
-        
-        self.btn_bench = QPushButton("Run Stress Test (500k)")
-        self.btn_bench.clicked.connect(self.run_bench)
-        sidebar_layout.addWidget(self.btn_bench)
-        
-        self.label_info = QLabel("FPS: 60")
-        sidebar_layout.addWidget(self.label_info)
-        sidebar_layout.addStretch()
-        
-        layout.addWidget(sidebar)
-        layout.addWidget(self.clip_widget)
+    def open_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Входной файл", "", "Текст (*.txt)")
+        if not path:
+            return
+        try:
+            self.segs, self.window, self.polys = pr.parse_file(path)
+            self.big = self.tree = None
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "Ошибка", str(e))
+            return
+        self.recompute()
 
-    def toggle_mode(self):
-        self.clip_widget.mode = "Polygon" if self.clip_widget.mode == "Segments" else "Segments"
-    
-    def toggle_algo(self):
-        self.clip_widget.algo = "Liang-Barsky" if self.clip_widget.algo == "Cohen-Sutherland" else "Cohen-Sutherland"
+    def make_big(self):
+        self.big = wk.make_dataset(500000)
+        self.tree = sp.QuadTree(self.big, (0, 0, 10000, 10000))
+        self.segs, self.polys = [], []
+        self.window = (3000.0, 3000.0, 4500.0, 4100.0)
+        self.canvas.scale, self.canvas.ox, self.canvas.oy = 0.06, 20.0, 600.0
+        self.recompute()
 
-    def run_bench(self):
-        res = worker.run_performance_test()
-        print("Bench Results:", res)
-        self.label_info.setText(f"CS: {res['time_cs']:.3f}s\nLB: {res['time_lb']:.3f}s\nAABB+CS: {res['time_aabb']:.3f}s")
+    def recompute(self, *_):
+        t = time.perf_counter()
+        w = self.window
+        if self.big is not None:
+            if self.use_tree.isChecked():
+                full, out = self.tree.clip(w)
+                vis = np.vstack([full, out])
+            else:
+                m = sp.aabb_mask(self.big, w)
+                vis = sp.liang_barsky_vec(self.big[m], w)[1]
+            self.visible = vis
+            self.clipped = []
+            self.segs = []
+            n = len(self.big)
+        else:
+            m = "cohen" if self.alg.currentIndex() == 0 else "liang"
+            self.visible = wk.clip_segments(self.segs, w, m)
+            self.clipped = wk.clip_polygons(self.polys, w, "auto" if self.palg.currentIndex() == 0 else "weiler")
+            n = len(self.segs)
+        dt = time.perf_counter() - t
+        self.stat.setText("Отрезков: %d, видимых: %d\nМногоугольников после отсечения: %d\nВремя: %.2f мс (%.0f FPS)"
+                          % (n, len(self.visible), len(self.clipped), dt * 1000, 1 / max(dt, 1e-9)))
+        self.canvas.update()
 
-    def update_scene(self):
-        # Move window slightly for 60fps demo
-        self.angle += 0.05
-        cx, cy = 400, 300
-        r = 100
-        x, y = cx + r * np.cos(self.angle), cy + r * np.sin(self.angle)
-        self.clip_widget.window_rect = (x - 100, y - 100, x + 100, y + 100)
-        self.clip_widget.update()
+
+def run():
+    import sys
+    app = QApplication(sys.argv)
+    w = MainWindow()
+    w.resize(1100, 680)
+    w.show()
+    sys.exit(app.exec())

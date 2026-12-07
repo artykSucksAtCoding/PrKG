@@ -1,62 +1,71 @@
+"""Вычисления без GUI: отсечение набора, статистика операций, генерация данных, бенчмарки."""
 import time
 import numpy as np
-import clipping
-import spatial
+import clipping as cl
+import spatial as sp
 
-def generate_random_segments(n, bounds):
-    xmin, ymin, xmax, ymax = bounds
-    segments = np.random.uniform(xmin, ymin, (n, 4)).astype(np.float32)
-    segments[:, 2:] = np.random.uniform(xmin, ymin, (n, 2)).astype(np.float32)
-    # Scale to bounds
-    segments[:, [0, 2]] = segments[:, [0, 2]] * (xmax - xmin) + xmin
-    segments[:, [1, 3]] = segments[:, [1, 3]] * (ymax - ymin) + ymin
-    return segments
 
-def run_performance_test(n=500000):
-    bounds = (0, 0, 1000, 1000)
-    segments = generate_random_segments(n, bounds)
-    aabbs = spatial.get_aabb(segments)
-    
-    window = (400, 400, 600, 600)
-    
-    # 1. Bruteforce Cohen-Sutherland
-    start = time.perf_counter()
-    count_cs = 0
-    total_ops_cs = 0
+def clip_segments(segs, w, method="cohen"):
+    f = cl.cohen_sutherland if method == "cohen" else cl.liang_barsky
+    return [r for r in (f(s, w) for s in segs) if r is not None]
+
+
+def count_ops(segs, w):
+    a, b = cl.new_ops(), cl.new_ops()
+    for s in segs:
+        cl.cohen_sutherland(s, w, a)
+        cl.liang_barsky(s, w, b)
+    return a, b
+
+
+def clip_polygons(polys, w, algorithm="auto"):
+    clip = cl.rect_polygon(w)
+    out = []
+    for p in polys:
+        if algorithm == "weiler" or (algorithm == "auto" and not is_convex(p)):
+            out.extend(cl.weiler_atherton(p, clip))
+        else:
+            r = cl.sutherland_hodgman(cl.ensure_ccw(p), clip)
+            if len(r) >= 3:
+                out.append(r)
+    return out
+
+
+def is_convex(poly):
+    n, sign = len(poly), 0
     for i in range(n):
-        s = segments[i]
-        res = clipping.cohen_sutherland(s[0], s[1], s[2], s[3], *window)
-        if res[4]: count_cs += 1
-        total_ops_cs += res[5]
-    time_cs = time.perf_counter() - start
-    
-    # 2. Bruteforce Liang-Barsky
-    start = time.perf_counter()
-    count_lb = 0
-    total_ops_lb = 0
-    for i in range(n):
-        s = segments[i]
-        res = clipping.liang_barsky(s[0], s[1], s[2], s[3], *window)
-        if res[4]: count_lb += 1
-        total_ops_lb += res[5]
-    time_lb = time.perf_counter() - start
+        a, b, c = poly[i], poly[(i + 1) % n], poly[(i + 2) % n]
+        z = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        if abs(z) < cl.EPS:
+            continue
+        if sign == 0:
+            sign = 1 if z > 0 else -1
+        elif (z > 0) != (sign > 0):
+            return False
+    return True
 
-    # 3. AABB + CS
-    start = time.perf_counter()
-    mask = spatial.fast_filter_aabb(aabbs, *window)
-    count_aabb = 0
-    for i in range(n):
-        if mask[i]:
-            s = segments[i]
-            res = clipping.cohen_sutherland(s[0], s[1], s[2], s[3], *window)
-            if res[4]: count_aabb += 1
-    time_aabb = time.perf_counter() - start
 
-    return {
-        "n": n,
-        "time_cs": time_cs,
-        "time_lb": time_lb,
-        "time_aabb": time_aabb,
-        "ops_cs": total_ops_cs / n,
-        "ops_lb": total_ops_lb / n
-    }
+def make_dataset(n, size=10000.0, max_len=60.0, seed=0):
+    rg = np.random.default_rng(seed)
+    a = rg.uniform(0, size, (n, 2))
+    b = np.clip(a + rg.uniform(-max_len, max_len, (n, 2)), 0, size)
+    return np.hstack([a, b]).astype(np.float64)
+
+
+def bench_frame(S, tree, windows):
+    """Среднее время кадра (с) для трёх способов: полный перебор, AABB+ЛБ, Quadtree."""
+    res = {}
+    t = time.perf_counter()
+    for w in windows:
+        sp.liang_barsky_vec(S, w)
+    res["brute"] = (time.perf_counter() - t) / len(windows)
+    t = time.perf_counter()
+    for w in windows:
+        m = sp.aabb_mask(S, w)
+        sp.liang_barsky_vec(S[m], w)
+    res["aabb"] = (time.perf_counter() - t) / len(windows)
+    t = time.perf_counter()
+    for w in windows:
+        tree.clip(w)
+    res["quadtree"] = (time.perf_counter() - t) / len(windows)
+    return res
